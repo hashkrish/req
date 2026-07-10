@@ -1,0 +1,28 @@
+# req demo — Enter sends the request under the cursor, ]] / [[ jump
+# between requests, Tab focuses the response, gh toggles headers there.
+
+@base = https://httpbin.org
+
+### Simple GET
+GET {{base}}/get?hello=world
+
+### Create user
+# @name create
+POST {{base}}/post
+Content-Type: application/json
+
+{
+  "name": "test",
+  "id": "{{$uuid}}",
+  "at": "{{$timestamp}}"
+}
+
+### Chain from the previous response
+# run "Create user" first, then this — the url comes from its response
+GET {{create.response.body.$.json.name}}.example.com
+# @timeout 5s
+
+### Self-signed local server
+# @no-verify-ssl
+# @no-redirect
+GET https://localhost:8443/health

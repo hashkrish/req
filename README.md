@@ -1,0 +1,142 @@
+# req
+
+A minimal, terminal-first HTTP client in the spirit of
+[restclient.el](https://github.com/pashky/restclient.el): plain-text `.http`
+files are the source of truth, the TUI is a vim-flavored editor and runner
+around them. No collections database, no mouse, nothing between you and the
+request.
+
+```
+$ req api.http
+→ cursor on a request, Enter → response opens in a split, pretty-printed
+```
+
+## The flow
+
+```
+┌───────────── editor (vim) ───────────────┬──── response ─────────────────┐
+│ @base = http://localhost:3000            │ 200 OK · 12ms · 1.2 KB · login│
+│                                          │ {                             │
+│ ### Login                                │   "token": "…"                │
+│ # @name login                            │ }                             │
+│ POST {{base}}/auth/login                 │                               │
+│ Content-Type: application/json           │                               │
+│                                          │                               │
+│ {"user": "me", "pass": "{{$dotenv PW}}"} │                               │
+├──────────────────────────────────────────┴───────────────────────────────┤
+│ NORMAL │ api.http │ env:local                                        4:1 │
+└───────────────────────────────────────────────────────────────────────────┘
+```
+
+## Keys
+
+| Key | Action |
+|---|---|
+| `Enter` | send the request under the cursor |
+| `Esc` | cancel the in-flight request |
+| `]]` / `[[` | next / previous request |
+| `Tab` | cycle focus editor ↔ response (↔ tree) |
+| `ge` | environment picker |
+| `gt` | toggle the file/request tree |
+| `gH` | history (Enter re-runs, `y` copies as curl) |
+| `yc` | yank request under cursor as a curl command |
+| `:` | command line |
+| vim | `hjkl w b e 0 $ gg G i a o dd yy ciw v / n N u ctrl-r …` |
+
+In the response pane: `q` close, `gh` toggle headers, `gr` raw/pretty, `/`
+search, `y` yank — the pane is a read-only vim buffer.
+
+Commands: `:w` `:q` `:wq` `:env <name>` `:send` `:hist`
+`:curl <paste a curl command>` `:sav <path>` (write response body to a file).
+
+## .http format
+
+Compatible with the common restclient.el / VS Code REST Client /
+IntelliJ HTTP Client subset:
+
+```http
+@base = http://localhost:3000        # file-level variable
+
+### Login                            # ### separates requests
+# @name login                        # names it for chaining
+POST {{base}}/auth/login
+Content-Type: application/json
+
+{"user": "a", "pass": "b"}
+
+### Profile
+GET {{base}}/me
+Authorization: Bearer {{login.response.body.$.token}}   # JSONPath into a named response
+
+### Upload from a file
+POST {{base}}/import
+Content-Type: application/json
+
+< ./payload.json
+```
+
+Per-request directives: `# @name x`, `# @timeout 30s`, `# @no-redirect`,
+`# @no-cookie-jar`, `# @no-verify-ssl`.
+
+Variables resolve in this order: chained captures → file `@vars` → selected
+environment → `.env` file. Builtins: `{{$uuid}}`, `{{$timestamp}}`,
+`{{$isoTimestamp}}`, `{{$randomInt 1 100}}`, `{{$processEnv NAME}}`,
+`{{$dotenv NAME}}`. Bare `localhost:3000/x` URLs work — `http://` is implied.
+
+## Environments
+
+`http-client.env.json` next to your `.http` files (VS Code REST Client
+compatible), plus an optional `http-client.env.json.user` overlay for
+secrets — gitignore that one:
+
+```json
+{
+  "$shared": { "api_version": "v2" },
+  "local":   { "base_url": "http://localhost:8080" },
+  "staging": { "base_url": "https://staging.example.com" }
+}
+```
+
+Switch with `ge` or `:env staging`; the last-used environment per project is
+remembered across sessions. With exactly one environment defined it is
+selected automatically.
+
+## Config
+
+`~/.config/req/config.toml`, overridden by `./req.toml` in the project,
+overridden per request by `# @directives`:
+
+```toml
+timeout = "30s"
+follow_redirects = true
+verify_tls = true          # false: accept self-signed certs everywhere
+cookie_jar = true          # session-wide cookie jar (in memory)
+proxy = ""                 # explicit proxy; HTTP(S)_PROXY env is respected
+
+[default_headers]
+User-Agent = "req"
+```
+
+## History
+
+Every executed request (as actually sent, variables resolved) is appended to
+a per-project JSONL file under the platform data dir, capped at 10 MB. `gH`
+lists it newest-first; Enter re-runs an entry, `y` copies it as curl.
+Note: headers are stored as sent — including `Authorization`.
+
+## Headless
+
+```sh
+req send api.http --name login --env local | jq .token
+req send api.http -i             # include status line + headers
+req send api.http --fail         # exit 22 on HTTP 4xx/5xx (for CI)
+```
+
+Body goes to stdout, the `200 OK · 12ms · 1.2 KB` summary to stderr.
+
+## Build
+
+```sh
+cargo build --release            # binary at target/release/req
+cargo test
+```

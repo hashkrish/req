@@ -401,6 +401,7 @@ impl App {
                 Some(name) => self.set_env(name),
                 None => self.open_env_picker(),
             },
+            "var" => self.var_command(arg),
             "hist" | "history" => self.open_history(),
             "curl" => self.import_curl(arg),
             "tree" => self.toggle_sidebar(),
@@ -642,6 +643,52 @@ impl App {
             state.save_last_env(&self.project_dir, name);
         }
         self.status = Some(StatusMsg::info(format!("environment: {name}")));
+    }
+
+    /// `:var name` shows the value resolved for the active environment;
+    /// `:var name value` writes it into that environment's block in
+    /// http-client.env.json and reloads, so the next send uses it.
+    fn var_command(&mut self, arg: Option<&str>) {
+        let Some(arg) = arg.filter(|a| !a.is_empty()) else {
+            self.status = Some(StatusMsg::error("usage: :var name [value]"));
+            return;
+        };
+        let Some(env) = self.env_name.clone() else {
+            self.status = Some(StatusMsg::error("no active environment (ge to pick)"));
+            return;
+        };
+        let (name, value) = match arg.split_once(char::is_whitespace) {
+            Some((n, v)) => (n, Some(v.trim())),
+            None => (arg, None),
+        };
+        let Some(value) = value else {
+            self.status = Some(match self.envs.resolved(Some(&env)).get(name) {
+                Some(v) => {
+                    let shown = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+                    StatusMsg::info(format!("{name} = {shown}"))
+                }
+                None => StatusMsg::error(format!("'{name}' not set in {env}")),
+            });
+            return;
+        };
+        match self.envs.set_var(&env, name, value) {
+            Ok(()) => {
+                self.envs = Environments::load(&self.project_dir);
+                // The .user overlay wins at load time; say so instead of
+                // letting the send silently use a different value.
+                let live = self.envs.resolved(Some(&env));
+                let msg = if live.get(name).and_then(|v| v.as_str()) == Some(value) {
+                    format!("{name} set in {env}")
+                } else {
+                    format!(
+                        "{name} set in {env} (shadowed by {})",
+                        crate::env::USER_ENV_FILE
+                    )
+                };
+                self.status = Some(StatusMsg::info(msg));
+            }
+            Err(e) => self.status = Some(StatusMsg::error(format!("{e:#}"))),
+        }
     }
 
     /// Move the cursor to the next (+1) or previous (-1) request block.

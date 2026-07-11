@@ -1,4 +1,4 @@
-# CLAUDE.md — req (http-client-tui)
+# CLAUDE.md — req
 
 `req` is a minimal, restclient.el-style terminal HTTP client: plain `.http`
 files are the source of truth, the TUI is a vim editor + runner around them.

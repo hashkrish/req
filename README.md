@@ -46,7 +46,7 @@ $ req api.http
 In the response pane: `q` close, `gh` toggle headers, `gr` raw/pretty, `/`
 search, `y` yank — the pane is a read-only vim buffer.
 
-Commands: `:w` `:q` `:wq` `:env <name>` `:send` `:hist`
+Commands: `:w` `:q` `:wq` `:env <name>` `:var <name> [value]` `:send` `:hist`
 `:curl <paste a curl command>` `:sav <path>` (write response body to a file).
 
 ## .http format
@@ -100,6 +100,11 @@ secrets — gitignore that one:
 Switch with `ge` or `:env staging`; the last-used environment per project is
 remembered across sessions. With exactly one environment defined it is
 selected automatically.
+
+`:var token abc123` sets a variable in the active environment and writes it
+to `http-client.env.json` (key order preserved); `:var token` shows the
+resolved value. Keys defined in the `.user` overlay still win — the status
+line says so if your new value is shadowed.
 
 ## Config
 

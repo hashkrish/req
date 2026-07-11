@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value};
 
 pub const ENV_FILE: &str = "http-client.env.json";
@@ -81,6 +82,37 @@ impl Environments {
 
     pub fn contains(&self, name: &str) -> bool {
         self.envs.contains_key(name)
+    }
+
+    /// Set `key` = `value` under `env` in the base env file and rewrite it.
+    /// The file is re-serialized (pretty, key order preserved); a malformed
+    /// file is never overwritten. The `.user` overlay is left alone — if it
+    /// also defines `key`, it still wins at load time.
+    pub fn set_var(&self, env: &str, key: &str, value: &str) -> Result<()> {
+        let dir = self
+            .dir
+            .as_ref()
+            .ok_or_else(|| anyhow!("no {ENV_FILE} found"))?;
+        let path = dir.join(ENV_FILE);
+        // Missing base file is fine (envs may come from the .user overlay);
+        // an unparsable one is not — bail rather than clobber user edits.
+        let mut root = match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str::<Value>(&text) {
+                Ok(Value::Object(root)) => root,
+                _ => bail!("{ENV_FILE} is not valid json; fix it first"),
+            },
+            Err(_) => Map::new(),
+        };
+        let block = root
+            .entry(env.to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Value::Object(vars) = block else {
+            bail!("'{env}' in {ENV_FILE} is not an object");
+        };
+        vars.insert(key.to_string(), Value::String(value.to_string()));
+        let mut text = serde_json::to_string_pretty(&Value::Object(root))?;
+        text.push('\n');
+        std::fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))
     }
 
     /// Variables for `name` with `$shared` merged underneath.
@@ -174,5 +206,64 @@ mod tests {
     fn malformed_json_is_ignored() {
         let envs = Environments::from_json("not json");
         assert!(envs.is_empty());
+    }
+
+    /// Fresh directory for tests that touch the filesystem.
+    fn scratch_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("req-env-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn set_var_updates_env_and_preserves_order() {
+        let dir = scratch_dir();
+        std::fs::write(
+            dir.join(ENV_FILE),
+            r#"{ "prod": {"z_url": "https://x", "auth": "old"}, "local": {"host": "l"} }"#,
+        )
+        .unwrap();
+        let envs = Environments::load(&dir);
+        envs.set_var("prod", "auth", "new").unwrap();
+        envs.set_var("prod", "extra", "1").unwrap();
+
+        let text = std::fs::read_to_string(dir.join(ENV_FILE)).unwrap();
+        // z_url was first in the file and must stay ahead of auth.
+        assert!(text.find("z_url").unwrap() < text.find("auth").unwrap());
+        let reloaded = Environments::load(&dir);
+        let vars = reloaded.resolved(Some("prod"));
+        assert_eq!(vars.get("auth").unwrap(), "new");
+        assert_eq!(vars.get("extra").unwrap(), "1");
+        assert_eq!(reloaded.resolved(Some("local")).get("host").unwrap(), "l");
+    }
+
+    #[test]
+    fn set_var_creates_missing_base_file_and_env_block() {
+        let dir = scratch_dir();
+        // Only the user overlay exists; the base file must be created.
+        std::fs::write(dir.join(USER_ENV_FILE), r#"{ "local": {"secret": "s"} }"#).unwrap();
+        let envs = Environments::load(&dir);
+        envs.set_var("local", "host", "localhost").unwrap();
+
+        let reloaded = Environments::load(&dir);
+        let vars = reloaded.resolved(Some("local"));
+        assert_eq!(vars.get("host").unwrap(), "localhost");
+        // Overlay still wins for keys it defines.
+        assert_eq!(vars.get("secret").unwrap(), "s");
+    }
+
+    #[test]
+    fn set_var_refuses_to_clobber_malformed_file() {
+        let dir = scratch_dir();
+        std::fs::write(dir.join(ENV_FILE), "{ broken").unwrap();
+        let envs = Environments {
+            dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        assert!(envs.set_var("local", "k", "v").is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join(ENV_FILE)).unwrap(),
+            "{ broken"
+        );
     }
 }

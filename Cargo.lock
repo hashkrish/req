@@ -1072,31 +1072,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "http-client-tui"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arboard",
- "axum",
- "base64",
- "clap",
- "crossterm",
- "dirs",
- "edtui",
- "jiff",
- "jsonpath-rust",
- "rand 0.9.4",
- "ratatui",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "toml",
- "uuid",
-]
-
-[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2297,6 +2272,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
+name = "req"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "axum",
+ "base64",
+ "clap",
+ "crossterm",
+ "dirs",
+ "edtui",
+ "jiff",
+ "jsonpath-rust",
+ "rand 0.9.4",
+ "ratatui",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "toml",
+ "uuid",
+]
+
+[[package]]
 name = "reqwest"
 version = "0.12.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2474,6 +2474,7 @@ version = "1.0.150"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
 dependencies = [
+ "indexmap",
  "itoa",
  "memchr",
  "serde",

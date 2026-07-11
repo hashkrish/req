@@ -1,10 +1,11 @@
 //! `{{variable}}` substitution engine.
 //!
 //! Resolution order for `{{name}}`:
-//! 1. chained response captures (`login.response.body.$.token`)
-//! 2. file-level `@name = value` variables
-//! 3. the selected environment (with `$shared` merged underneath)
-//! 4. `.env` file entries
+//! 1. `--var name=value` CLI overrides (headless send only)
+//! 2. chained response captures (`login.response.body.$.token`)
+//! 3. file-level `@name = value` variables
+//! 4. the selected environment (with `$shared` merged underneath)
+//! 5. `.env` file entries
 //!
 //! plus the `{{$...}}` builtins: `$uuid`, `$timestamp`, `$isoTimestamp`,
 //! `$randomInt min max`, `$processEnv NAME`, `$dotenv NAME`.
@@ -90,6 +91,8 @@ fn json_to_string(v: &Value) -> String {
 }
 
 pub struct VarContext<'a> {
+    /// Per-invocation `--var name=value` overrides; beat every other source.
+    pub cli_vars: &'a HashMap<String, String>,
     pub file_vars: &'a [(String, String)],
     /// Selected environment with `$shared` already merged underneath.
     pub env_vars: &'a serde_json::Map<String, Value>,
@@ -129,6 +132,9 @@ impl VarContext<'_> {
     fn lookup(&self, name: &str) -> Result<String> {
         if let Some(builtin) = name.strip_prefix('$') {
             return builtin_var(builtin, self.dotenv);
+        }
+        if let Some(v) = self.cli_vars.get(name) {
+            return Ok(v.clone());
         }
         if let Some(result) = self.captures.resolve(name) {
             return result;
@@ -223,6 +229,7 @@ mod tests {
     }
 
     struct Fixture {
+        cli_vars: HashMap<String, String>,
         file_vars: Vec<(String, String)>,
         env: serde_json::Map<String, Value>,
         captures: CaptureStore,
@@ -232,6 +239,7 @@ mod tests {
     impl Default for Fixture {
         fn default() -> Self {
             Self {
+                cli_vars: HashMap::new(),
                 file_vars: Vec::new(),
                 env: serde_json::Map::new(),
                 captures: CaptureStore::default(),
@@ -243,6 +251,7 @@ mod tests {
     impl Fixture {
         fn ctx(&self) -> VarContext<'_> {
             VarContext {
+                cli_vars: &self.cli_vars,
                 file_vars: &self.file_vars,
                 env_vars: &self.env,
                 captures: &self.captures,
@@ -269,6 +278,28 @@ mod tests {
         fx.env
             .insert("host".into(), Value::String("from-env".into()));
         assert_eq!(fx.ctx().substitute("{{host}}").unwrap(), "from-file");
+    }
+
+    #[test]
+    fn cli_var_shadows_file_and_env() {
+        let mut fx = Fixture::default();
+        fx.cli_vars.insert("host".into(), "from-cli".into());
+        fx.file_vars = vec![("host".to_string(), "from-file".to_string())];
+        fx.env
+            .insert("host".into(), Value::String("from-env".into()));
+        assert_eq!(fx.ctx().substitute("{{host}}").unwrap(), "from-cli");
+    }
+
+    #[test]
+    fn cli_var_value_is_expanded() {
+        let mut fx = Fixture::default();
+        fx.cli_vars.insert("url".into(), "http://{{host}}".into());
+        fx.env
+            .insert("host".into(), Value::String("localhost".into()));
+        assert_eq!(
+            fx.ctx().substitute("{{url}}/x").unwrap(),
+            "http://localhost/x"
+        );
     }
 
     #[test]

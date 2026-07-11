@@ -37,11 +37,15 @@ $ req api.http
 | `]]` / `[[` | next / previous request |
 | `Tab` | cycle focus editor ↔ response (↔ tree) |
 | `ge` | environment picker |
+| `gs` | request picker — fuzzy-pick a request and send it |
 | `gt` | toggle the file/request tree |
-| `gH` | history (Enter re-runs, `y` copies as curl) |
+| `gH` | history (Enter re-runs, `ctrl-y` copies as curl) |
 | `yc` | yank request under cursor as a curl command |
 | `:` | command line |
 | vim | `hjkl w b e 0 $ gg G i a o dd yy ciw v / n N u ctrl-r …` |
+
+Pickers filter as you type (fzf-style subsequence match): arrows or
+`ctrl-n`/`ctrl-p` move, Enter picks, Backspace widens, Esc closes.
 
 In the response pane: `q` close, `gh` toggle headers, `gr` raw/pretty, `/`
 search, `y` yank — the pane is a read-only vim buffer.
@@ -78,8 +82,8 @@ Content-Type: application/json
 Per-request directives: `# @name x`, `# @timeout 30s`, `# @no-redirect`,
 `# @no-cookie-jar`, `# @no-verify-ssl`.
 
-Variables resolve in this order: chained captures → file `@vars` → selected
-environment → `.env` file. Builtins: `{{$uuid}}`, `{{$timestamp}}`,
+Variables resolve in this order: `--var` CLI overrides (headless send) →
+chained captures → file `@vars` → selected environment → `.env` file. Builtins: `{{$uuid}}`, `{{$timestamp}}`,
 `{{$isoTimestamp}}`, `{{$randomInt 1 100}}`, `{{$processEnv NAME}}`,
 `{{$dotenv NAME}}`. Bare `localhost:3000/x` URLs work — `http://` is implied.
 
@@ -135,9 +139,15 @@ Note: headers are stored as sent — including `Authorization`.
 req send api.http --name login --env local | jq .token
 req send api.http -i             # include status line + headers
 req send api.http --fail         # exit 22 on HTTP 4xx/5xx (for CI)
+req send api.http --var token=abc --var host=dev.local   # per-run overrides
+req list api.http                # request names, one per line
+req send api.http -n "$(req list api.http | fzf)"        # fuzzy-pick + send
 ```
 
 Body goes to stdout, the `200 OK · 12ms · 1.2 KB` summary to stderr.
+`--var name=value` beats every other variable source for that run.
+Every `req list` line is a valid `--name`, including unnamed
+`METHOD url` requests.
 
 ## Build
 

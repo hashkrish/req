@@ -86,6 +86,8 @@ pub struct App {
     pub sidebar: Option<Sidebar>,
     /// Entries backing an open history picker, newest first.
     history_items: Vec<history::Entry>,
+    /// Buffer lines backing an open request picker, one per request.
+    request_lines: Vec<usize>,
     history: Option<History>,
     /// First key of a two-key normal-mode chord (g, ], [, y) awaiting its second key.
     pub pending: Option<char>,
@@ -156,6 +158,7 @@ impl App {
             picker: None,
             sidebar: None,
             history_items: Vec::new(),
+            request_lines: Vec::new(),
             history: History::for_project(&project_dir),
             pending: None,
             envs,
@@ -298,6 +301,7 @@ impl App {
     fn on_editor_chord(&mut self, prefix: char, key: KeyEvent) {
         match (prefix, key.code) {
             ('g', KeyCode::Char('e')) => self.open_env_picker(),
+            ('g', KeyCode::Char('s')) => self.open_request_picker(),
             ('g', KeyCode::Char('H')) => self.open_history(),
             ('g', KeyCode::Char('t')) => self.toggle_sidebar(),
             (']', KeyCode::Char(']')) => self.goto_request(1),
@@ -328,6 +332,7 @@ impl App {
                 ('g', KeyCode::Char('h')) => resp.toggle_headers(),
                 ('g', KeyCode::Char('r')) => resp.toggle_raw(),
                 ('g', KeyCode::Char('e')) => self.open_env_picker(),
+                ('g', KeyCode::Char('s')) => self.open_request_picker(),
                 _ => resp.replay_chord(prefix, key),
             }
             return;
@@ -473,16 +478,22 @@ impl App {
         };
     }
 
+    /// Picker keys are fzf-shaped: printable chars filter, arrows and
+    /// ctrl-n/p/j/k move, Enter picks, Esc closes.
     fn on_picker_key(&mut self, key: KeyEvent) {
         let Some(picker) = self.picker.as_mut() else {
             return;
         };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.picker = None,
-            KeyCode::Char('j') | KeyCode::Down => picker.select_next(),
-            KeyCode::Char('k') | KeyCode::Up => picker.select_prev(),
-            KeyCode::Char('y') if matches!(picker.action, PickerAction::History) => {
-                let idx = picker.selected;
+            KeyCode::Esc => self.picker = None,
+            KeyCode::Down => picker.select_next(),
+            KeyCode::Up => picker.select_prev(),
+            KeyCode::Char('n' | 'j') if ctrl => picker.select_next(),
+            KeyCode::Char('p' | 'k') if ctrl => picker.select_prev(),
+            KeyCode::Backspace => picker.pop_filter(),
+            KeyCode::Char('y') if ctrl && matches!(picker.action, PickerAction::History) => {
+                let idx = picker.current_index().unwrap_or(usize::MAX);
                 if let Some(entry) = self.history_items.get(idx) {
                     let cmd = curl::to_curl(&entry.to_prepared(&self.config));
                     self.picker = None;
@@ -496,7 +507,7 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                let idx = picker.selected;
+                let idx = picker.current_index().unwrap_or(usize::MAX);
                 let choice = picker.current().map(str::to_string);
                 let picker = self.picker.take().unwrap();
                 match picker.action {
@@ -517,8 +528,16 @@ impl App {
                             }
                         }
                     }
+                    PickerAction::SendRequest => {
+                        if let Some(&line) = self.request_lines.get(idx) {
+                            self.buffer.goto_line(line);
+                            self.focus = Focus::Editor;
+                            self.send_request_under_cursor();
+                        }
+                    }
                 }
             }
+            KeyCode::Char(c) if !ctrl => picker.push_filter(c),
             _ => {}
         }
     }
@@ -622,12 +641,31 @@ impl App {
             return;
         }
         let mut picker = Picker::new("environment", names, PickerAction::SelectEnv);
-        if let Some(current) = &self.env_name
-            && let Some(idx) = picker.items.iter().position(|n| n == current)
-        {
-            picker.selected = idx;
+        if let Some(current) = &self.env_name {
+            picker.select_item(current);
         }
         self.picker = Some(picker);
+    }
+
+    /// `gs`: fuzzy-pick a request from the buffer and send it.
+    fn open_request_picker(&mut self) {
+        let text = self.buffer.text();
+        let file = parser::parse(&text);
+        if file.requests.is_empty() {
+            self.status = Some(StatusMsg::error("no requests in buffer"));
+            return;
+        }
+        self.request_lines = file
+            .requests
+            .iter()
+            .map(|r| first_content_line(r, &text))
+            .collect();
+        let items = file.requests.iter().map(|r| r.label()).collect();
+        self.picker = Some(Picker::new(
+            "send request",
+            items,
+            PickerAction::SendRequest,
+        ));
     }
 
     fn set_env(&mut self, name: &str) {
@@ -756,7 +794,10 @@ impl App {
             .ok_or_else(|| anyhow::anyhow!("no request under cursor"))?;
 
         let env_vars = self.envs.resolved(self.env_name.as_deref());
+        // --var overrides are a headless-send affair; the TUI has none.
+        let no_cli_vars = std::collections::HashMap::new();
         let ctx = VarContext {
+            cli_vars: &no_cli_vars,
             file_vars: &file.variables,
             env_vars: &env_vars,
             captures: &self.captures,

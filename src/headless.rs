@@ -16,8 +16,41 @@ pub struct SendArgs {
     pub file: PathBuf,
     pub name: Option<String>,
     pub env: Option<String>,
+    /// `--var name=value` overrides, unparsed.
+    pub vars: Vec<String>,
     pub include: bool,
     pub fail: bool,
+}
+
+fn parse_cli_vars(raw: &[String]) -> Result<std::collections::HashMap<String, String>> {
+    let mut out = std::collections::HashMap::new();
+    for spec in raw {
+        let Some((name, value)) = spec.split_once('=') else {
+            bail!("--var needs name=value, got '{spec}'");
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("--var needs name=value, got '{spec}'");
+        }
+        out.insert(name.to_string(), value.to_string());
+    }
+    Ok(out)
+}
+
+/// `req list FILE`: one request label per line, ready for `| fzf` and
+/// feeding back into `req send FILE --name <pick>`.
+pub fn list(file: &Path) -> Result<()> {
+    let text =
+        std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
+    let http = parser::parse(&text);
+    if http.requests.is_empty() {
+        bail!("no requests in {}", file.display());
+    }
+    let mut out = std::io::stdout().lock();
+    for req in &http.requests {
+        writeln!(out, "{}", req.label())?;
+    }
+    Ok(())
 }
 
 /// Returns the process exit code.
@@ -34,15 +67,14 @@ pub fn send(args: SendArgs) -> Result<i32> {
             .requests
             .iter()
             .find(|r| r.name() == Some(name.as_str()))
+            // Fall back to the display label so every `--list` line is a
+            // valid --name, including unnamed `METHOD url` requests.
+            .or_else(|| http.requests.iter().find(|r| r.label() == *name))
             .ok_or_else(|| {
-                let available: Vec<&str> = http.requests.iter().filter_map(|r| r.name()).collect();
+                let available: Vec<String> = http.requests.iter().map(|r| r.label()).collect();
                 anyhow!(
                     "no request named '{name}' (available: {})",
-                    if available.is_empty() {
-                        "none — add # @name or ### titles".to_string()
-                    } else {
-                        available.join(", ")
-                    }
+                    available.join(", ")
                 )
             })?,
         None => &http.requests[0],
@@ -70,8 +102,10 @@ pub fn send(args: SendArgs) -> Result<i32> {
     };
     let env_vars = envs.resolved(env_name.as_deref());
     let dotenv = load_dotenv(envs.dir.as_deref().unwrap_or(&project_dir));
+    let cli_vars = parse_cli_vars(&args.vars)?;
     let captures = CaptureStore::default();
     let ctx = VarContext {
+        cli_vars: &cli_vars,
         file_vars: &http.variables,
         env_vars: &env_vars,
         captures: &captures,

@@ -43,6 +43,9 @@ enum Command {
         /// Environment to use (default: the only one, if exactly one exists)
         #[arg(long, short)]
         env: Option<String>,
+        /// Override a variable for this send (repeatable), highest precedence
+        #[arg(long = "var", value_name = "NAME=VALUE")]
+        vars: Vec<String>,
         /// Include the status line and response headers in stdout
         #[arg(long, short)]
         include: bool,
@@ -50,27 +53,43 @@ enum Command {
         #[arg(long)]
         fail: bool,
     },
+    /// List request names, one per line (pipe to fzf)
+    List {
+        /// .http file to list (defaults to the first *.http file here)
+        file: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    if let Some(Command::Send {
-        file,
-        name,
-        env,
-        include,
-        fail,
-    }) = cli.command
-    {
-        let code = headless::send(headless::SendArgs {
+    match cli.command {
+        Some(Command::Send {
             file,
             name,
             env,
+            vars,
             include,
             fail,
-        })?;
-        std::process::exit(code);
+        }) => {
+            let code = headless::send(headless::SendArgs {
+                file,
+                name,
+                env,
+                vars,
+                include,
+                fail,
+            })?;
+            std::process::exit(code);
+        }
+        Some(Command::List { file }) => {
+            let file = match file {
+                Some(f) => f,
+                None => default_http_file()?,
+            };
+            return headless::list(&file);
+        }
+        None => {}
     }
 
     let file = match cli.file {

@@ -7,7 +7,7 @@
 GET {{base}}/get?hello=world
 
 ### Create user
-# @name create
+# @name create_user
 POST {{base}}/post
 Content-Type: application/json
 
@@ -19,7 +19,7 @@ Content-Type: application/json
 
 ### Chain from the previous response
 # run "Create user" first, then this — the url comes from its response
-GET {{create.response.body.$.json.name}}.example.com
+GET {{create_user.response.body.$.json.name}}.example.com
 # @timeout 5s
 
 ### Self-signed local server

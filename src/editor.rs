@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use edtui::actions::Paste;
+use edtui::actions::{Paste, SelectInnerBetween, SelectInnerWord};
 use edtui::clipboard::{Clipboard, ClipboardTrait, InternalClipboard};
 use edtui::{EditorEventHandler, EditorMode, EditorState, Index2, Lines};
 
@@ -15,8 +15,18 @@ pub struct EditorBuffer {
     /// Shared handle to the clipboard edtui yanks into; edtui keeps its own
     /// copy private, and `p`/`P` need to read it.
     clip: Clipboard,
+    yank: Yank,
     saved_hash: u64,
     modified: bool,
+}
+
+/// Progress of a `y{motion}` / `yi{object}` typed in normal mode. edtui only
+/// knows `yy`, so the wrapper runs the yank operator itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Yank {
+    Idle,
+    Op,
+    Inner,
 }
 
 impl EditorBuffer {
@@ -38,6 +48,7 @@ impl EditorBuffer {
             path,
             handler: EditorEventHandler::default(),
             clip,
+            yank: Yank::Idle,
             saved_hash,
             modified: false,
         })
@@ -89,15 +100,39 @@ impl EditorBuffer {
 
     /// Normal-mode keys edtui gets wrong or lacks. Returns whether the key
     /// was consumed. edtui's `p` misplaces linewise text on the last line
-    /// and it has no `P`.
+    /// and it has no `P`; its only yank operator is `yy`.
     fn normal_key(&mut self, key: KeyEvent) -> bool {
-        if !matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
-            return false;
-        }
-        match key.code {
-            KeyCode::Char('p') => self.put(true),
-            KeyCode::Char('P') => self.put(false),
-            _ => return false,
+        let ch = match key.code {
+            KeyCode::Char(c)
+                if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) =>
+            {
+                Some(c)
+            }
+            _ => None,
+        };
+        // Any key ends a pending operator; unknown motions cancel it, like vim.
+        match std::mem::replace(&mut self.yank, Yank::Idle) {
+            Yank::Op => match ch {
+                Some('y') => {
+                    let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+                    self.handler.on_key_event(y, &mut self.state);
+                    self.handler.on_key_event(y, &mut self.state);
+                }
+                Some('i') => self.yank = Yank::Inner,
+                Some(m) => self.yank_motion(m),
+                None => {}
+            },
+            Yank::Inner => {
+                if let Some(obj) = ch {
+                    self.yank_inner(obj);
+                }
+            }
+            Yank::Idle => match ch {
+                Some('y') => self.yank = Yank::Op,
+                Some('p') => self.put(true),
+                Some('P') => self.put(false),
+                _ => return false,
+            },
         }
         true
     }
@@ -107,6 +142,44 @@ impl EditorBuffer {
             .split('\n')
             .map(|l| l.chars().collect())
             .collect()
+    }
+
+    /// `y` + `w e b $ 0 ^`, within the cursor line. Vim leaves the cursor at
+    /// the start of the yanked text.
+    fn yank_motion(&mut self, motion: char) {
+        let rows = self.rows();
+        let row = self.state.cursor.row.min(rows.len().saturating_sub(1));
+        let Some(line) = rows.get(row) else {
+            return;
+        };
+        if let Some((start, end)) = motion_range(line, self.state.cursor.col, motion) {
+            if start < end {
+                self.clip.set_text(line[start..end].iter().collect());
+            }
+            self.state.cursor = Index2::new(row, start);
+        }
+    }
+
+    /// `yi` + an object, reusing edtui's visual-mode text object selection.
+    fn yank_inner(&mut self, obj: char) {
+        let delims = match obj {
+            'w' => None,
+            '"' | '\'' | '`' => Some((obj, obj)),
+            '(' | ')' | 'b' => Some(('(', ')')),
+            '[' | ']' => Some(('[', ']')),
+            '{' | '}' | 'B' => Some(('{', '}')),
+            _ => return,
+        };
+        match delims {
+            None => self.state.execute(SelectInnerWord),
+            Some((open, close)) => self.state.execute(SelectInnerBetween::new(open, close)),
+        }
+        if let Some(sel) = self.state.selection.take() {
+            self.clip
+                .set_text(String::from(sel.copy_from(&self.state.lines)));
+            self.state.cursor = sel.start();
+        }
+        self.state.mode = EditorMode::Normal;
     }
 
     /// Vim `p` (`after`) / `P`: put the clipboard after or before the cursor.
@@ -268,6 +341,77 @@ fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+/// Vim character classes for word motions.
+fn char_class(c: char) -> u8 {
+    if c.is_whitespace() {
+        0
+    } else if c.is_alphanumeric() || c == '_' {
+        1
+    } else {
+        2
+    }
+}
+
+/// Half-open column range a yank with `motion` covers on `line`, or `None`
+/// for an unsupported motion. Motions stop at the end of the line.
+fn motion_range(line: &[char], col: usize, motion: char) -> Option<(usize, usize)> {
+    let len = line.len();
+    if len == 0 {
+        return Some((0, 0));
+    }
+    let col = col.min(len - 1);
+    let class = |i: usize| char_class(line[i]);
+    match motion {
+        'w' => {
+            let mut end = col;
+            let k = class(col);
+            if k != 0 {
+                while end < len && class(end) == k {
+                    end += 1;
+                }
+            }
+            while end < len && class(end) == 0 {
+                end += 1;
+            }
+            Some((col, end))
+        }
+        'e' => {
+            let mut end = col + 1;
+            while end < len && class(end) == 0 {
+                end += 1;
+            }
+            if end >= len {
+                return Some((col, len));
+            }
+            let k = class(end);
+            while end + 1 < len && class(end + 1) == k {
+                end += 1;
+            }
+            Some((col, end + 1))
+        }
+        'b' => {
+            let mut start = col;
+            while start > 0 && class(start - 1) == 0 {
+                start -= 1;
+            }
+            if start > 0 {
+                let k = class(start - 1);
+                while start > 0 && class(start - 1) == k {
+                    start -= 1;
+                }
+            }
+            Some((start, col))
+        }
+        '$' => Some((col, len)),
+        '0' => Some((0, col)),
+        '^' => {
+            let first = line.iter().take_while(|c| c.is_whitespace()).count();
+            Some((first.min(col), first.max(col)))
+        }
+        _ => None,
+    }
+}
+
 /// edtui only appends to the search pattern for chars with no modifiers, so
 /// uppercase letters and shifted symbols (`G`, `?`) are silently dropped.
 /// Terminals already deliver the shifted char, so the flag can go.
@@ -298,6 +442,7 @@ mod tests {
             path: PathBuf::new(),
             handler: EditorEventHandler::default(),
             clip: Clipboard::new(InternalClipboard::default()),
+            yank: Yank::Idle,
             saved_hash: 0,
             modified: false,
         };
@@ -362,6 +507,7 @@ mod tests {
             path: PathBuf::new(),
             handler: EditorEventHandler::default(),
             clip: Clipboard::new(InternalClipboard::default()),
+            yank: Yank::Idle,
             saved_hash: 0,
             modified: false,
         };
@@ -379,6 +525,7 @@ mod tests {
             path: PathBuf::new(),
             handler: EditorEventHandler::default(),
             clip: Clipboard::new(InternalClipboard::default()),
+            yank: Yank::Idle,
             saved_hash: 0,
             modified: false,
         };
@@ -397,6 +544,7 @@ mod tests {
             path: PathBuf::new(),
             handler: EditorEventHandler::default(),
             clip: Clipboard::new(InternalClipboard::default()),
+            yank: Yank::Idle,
             saved_hash: 0,
             modified: false,
         };
@@ -408,6 +556,45 @@ mod tests {
         for c in keys.chars() {
             buf.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         }
+    }
+
+    #[test]
+    fn motion_ranges() {
+        let line: Vec<char> = "GET /api/users  x".chars().collect();
+        assert_eq!(motion_range(&line, 0, 'w'), Some((0, 4)));
+        assert_eq!(motion_range(&line, 4, 'w'), Some((4, 5)));
+        assert_eq!(motion_range(&line, 0, 'e'), Some((0, 3)));
+        assert_eq!(motion_range(&line, 2, 'e'), Some((2, 5)));
+        assert_eq!(motion_range(&line, 7, 'b'), Some((5, 7)));
+        assert_eq!(motion_range(&line, 16, 'w'), Some((16, 17)));
+        assert_eq!(motion_range(&line, 5, '$'), Some((5, 17)));
+        assert_eq!(motion_range(&line, 5, '0'), Some((0, 5)));
+        assert_eq!(motion_range(&line, 5, 'q'), None);
+    }
+
+    #[test]
+    fn yank_operators() {
+        let mut buf = buffer("GET /api/users \"a b\" (x y)");
+        keys(&mut buf, "wwyiw");
+        assert_eq!(buf.clip.get_text(), "api");
+        assert_eq!(buf.cursor(), Index2::new(0, 5));
+        keys(&mut buf, "0yw");
+        assert_eq!(buf.clip.get_text(), "GET ");
+        keys(&mut buf, "$yb");
+        assert_eq!(buf.clip.get_text(), "y");
+        keys(&mut buf, "$hhhhhhhyi\"");
+        assert_eq!(buf.clip.get_text(), "a b");
+        keys(&mut buf, "$hyi(");
+        assert_eq!(buf.clip.get_text(), "x y");
+        assert_eq!(buf.mode(), EditorMode::Normal);
+        assert_eq!(buf.text(), "GET /api/users \"a b\" (x y)");
+    }
+
+    #[test]
+    fn yy_still_reaches_edtui() {
+        let mut buf = buffer("a\nb");
+        keys(&mut buf, "yyjp");
+        assert_eq!(buf.text(), "a\nb\na");
     }
 
     #[test]

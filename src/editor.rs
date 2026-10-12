@@ -135,9 +135,24 @@ impl EditorBuffer {
         self.refresh_modified();
     }
 
+    /// Terminal (bracketed) paste inserts the text literally at the cursor,
+    /// as vim does; edtui would treat it like `p` and land one char late.
     pub fn handle_paste(&mut self, text: String) {
-        self.handler.on_paste_event(text, &mut self.state);
-        self.refresh_modified();
+        match self.state.mode {
+            EditorMode::Normal | EditorMode::Insert => {
+                let (rows, end) = insert_chars(self.rows(), self.state.cursor, &text);
+                let cursor = if self.state.mode == EditorMode::Insert {
+                    end
+                } else {
+                    Index2::new(end.row, end.col.saturating_sub(1))
+                };
+                self.apply(rows, cursor);
+            }
+            _ => {
+                self.handler.on_paste_event(text, &mut self.state);
+                self.refresh_modified();
+            }
+        }
     }
 
     pub fn save(&mut self) -> Result<()> {
@@ -374,6 +389,43 @@ mod tests {
         buf.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
         assert_eq!(buf.text(), "ab");
         assert_eq!(buf.clip.get_text(), "X");
+    }
+
+    fn buffer(text: &str) -> EditorBuffer {
+        let mut buf = EditorBuffer {
+            state: EditorState::new(Lines::from(text)),
+            path: PathBuf::new(),
+            handler: EditorEventHandler::default(),
+            clip: Clipboard::new(InternalClipboard::default()),
+            saved_hash: 0,
+            modified: false,
+        };
+        buf.state.set_clipboard(buf.clip.clone());
+        buf
+    }
+
+    fn keys(buf: &mut EditorBuffer, keys: &str) {
+        for c in keys.chars() {
+            buf.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+    }
+
+    #[test]
+    fn terminal_paste_inserts_at_cursor() {
+        let mut buf = buffer("abcd");
+        keys(&mut buf, "l");
+        buf.handle_paste("XY".into());
+        assert_eq!(buf.text(), "aXYbcd");
+        assert_eq!(buf.cursor(), Index2::new(0, 2));
+
+        let mut buf = buffer("abcd");
+        keys(&mut buf, "li");
+        buf.handle_paste("X\rY".into());
+        assert_eq!(buf.text(), "aX\nYbcd");
+        assert_eq!(buf.cursor(), Index2::new(1, 1));
+        buf.state.mode = EditorMode::Normal;
+        keys(&mut buf, "u");
+        assert_eq!(buf.text(), "abcd");
     }
 
     #[test]

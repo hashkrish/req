@@ -85,6 +85,7 @@ impl ResponseView {
                 return;
             }
         }
+        let key = crate::editor::search_key(self.state.mode, key);
         self.handler.on_key_event(key, &mut self.state);
     }
 

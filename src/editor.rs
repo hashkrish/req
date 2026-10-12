@@ -2,7 +2,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use edtui::{EditorEventHandler, EditorMode, EditorState, Index2, Lines};
 
 /// A file-backed edtui buffer: vim editing plus load/save and a modified flag.
@@ -59,6 +59,7 @@ impl EditorBuffer {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        let key = search_key(self.state.mode, key);
         self.handler.on_key_event(key, &mut self.state);
         self.refresh_modified();
     }
@@ -112,8 +113,49 @@ impl EditorBuffer {
     }
 }
 
+/// edtui only appends to the search pattern for chars with no modifiers, so
+/// uppercase letters and shifted symbols (`G`, `?`) are silently dropped.
+/// Terminals already deliver the shifted char, so the flag can go.
+pub fn search_key(mode: EditorMode, mut key: KeyEvent) -> KeyEvent {
+    if mode == EditorMode::Search
+        && matches!(key.code, KeyCode::Char(_))
+        && key.modifiers == KeyModifiers::SHIFT
+    {
+        key.modifiers = KeyModifiers::NONE;
+    }
+    key
+}
+
 fn hash_str(s: &str) -> u64 {
     let mut h = DefaultHasher::new();
     s.hash(&mut h);
     h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_accepts_uppercase() {
+        let mut buf = EditorBuffer {
+            state: EditorState::new(Lines::from("x\nGET /a")),
+            path: PathBuf::new(),
+            handler: EditorEventHandler::default(),
+            saved_hash: 0,
+            modified: false,
+        };
+        buf.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for c in ['G', 'E', 'T'] {
+            buf.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT));
+        }
+        assert_eq!(buf.state.search_pattern(), "GET");
+        assert_eq!(buf.cursor(), Index2::new(1, 0));
+    }
+
+    #[test]
+    fn shift_kept_outside_search() {
+        let key = KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT);
+        assert_eq!(search_key(EditorMode::Normal, key), key);
+    }
 }

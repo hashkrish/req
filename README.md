@@ -14,17 +14,17 @@ $ req api.http
 ## The flow
 
 ```
-┌───────────── editor (vim) ───────────────┬──── response ─────────────────┐
-│ @base = http://localhost:3000            │ 200 OK · 12ms · 1.2 KB · login│
-│                                          │ {                             │
-│ ### Login                                │   "token": "…"                │
-│ # @name login                            │ }                             │
-│ POST {{base}}/auth/login                 │                               │
-│ Content-Type: application/json           │                               │
-│                                          │                               │
-│ {"user": "me", "pass": "{{$dotenv PW}}"} │                               │
-├──────────────────────────────────────────┴───────────────────────────────┤
-│ NORMAL │ api.http │ env:local                                        4:1 │
+┌───────────── editor (vim) ───────────────┬──── response ──────────────────┐
+│ @base = http://localhost:3000            │ 200 OK · 12ms · 1.2 KB · login │
+│                                          │ {                              │
+│ ### Login                                │   "token": "…"                 │
+│ # @name login                            │ }                              │
+│ POST {{base}}/auth/login                 │                                │
+│ Content-Type: application/json           │                                │
+│                                          │                                │
+│ {"user": "me", "pass": "{{$dotenv PW}}"} │                                │
+├──────────────────────────────────────────┴────────────────────────────────┤
+│ NORMAL │ api.http │ env:local                                        4:1  │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 

@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use edtui::actions::Paste;
+use edtui::clipboard::{Clipboard, ClipboardTrait, InternalClipboard};
 use edtui::{EditorEventHandler, EditorMode, EditorState, Index2, Lines};
 
 /// A file-backed edtui buffer: vim editing plus load/save and a modified flag.
@@ -10,6 +12,9 @@ pub struct EditorBuffer {
     pub state: EditorState,
     pub path: PathBuf,
     handler: EditorEventHandler,
+    /// Shared handle to the clipboard edtui yanks into; edtui keeps its own
+    /// copy private, and `p`/`P` need to read it.
+    clip: Clipboard,
     saved_hash: u64,
     modified: bool,
 }
@@ -24,12 +29,15 @@ impl EditorBuffer {
             Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
         };
         let mut state = EditorState::new(Lines::from(text.as_str()));
+        let clip = Clipboard::default();
+        state.set_clipboard(clip.clone());
         state.set_highlights(crate::ui::highlight::http_highlights(&text));
         let saved_hash = hash_str(&text);
         Ok(Self {
             state,
             path,
             handler: EditorEventHandler::default(),
+            clip,
             saved_hash,
             modified: false,
         })
@@ -59,8 +67,71 @@ impl EditorBuffer {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        if self.state.mode == EditorMode::Normal && self.normal_key(key) {
+            self.refresh_modified();
+            return;
+        }
+        // Vim returns the cursor to the start of a visual yank; edtui leaves
+        // it at the end, which shifts where the next `p` lands.
+        let yank_start = match (self.state.mode, key.code, &self.state.selection) {
+            (EditorMode::Visual, KeyCode::Char('y'), Some(sel)) if key.modifiers.is_empty() => {
+                Some(sel.start())
+            }
+            _ => None,
+        };
         let key = search_key(self.state.mode, key);
         self.handler.on_key_event(key, &mut self.state);
+        if let Some(start) = yank_start {
+            self.state.cursor = start;
+        }
+        self.refresh_modified();
+    }
+
+    /// Normal-mode keys edtui gets wrong or lacks. Returns whether the key
+    /// was consumed. edtui's `p` misplaces linewise text on the last line
+    /// and it has no `P`.
+    fn normal_key(&mut self, key: KeyEvent) -> bool {
+        if !matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
+            return false;
+        }
+        match key.code {
+            KeyCode::Char('p') => self.put(true),
+            KeyCode::Char('P') => self.put(false),
+            _ => return false,
+        }
+        true
+    }
+
+    fn rows(&self) -> Vec<Vec<char>> {
+        self.text()
+            .split('\n')
+            .map(|l| l.chars().collect())
+            .collect()
+    }
+
+    /// Vim `p` (`after`) / `P`: put the clipboard after or before the cursor.
+    fn put(&mut self, after: bool) {
+        let text = self.clip.get_text();
+        if text.is_empty() {
+            return;
+        }
+        let (rows, cursor) = put_text(self.rows(), self.state.cursor, &text, after);
+        self.apply(rows, cursor);
+    }
+
+    /// Replace the buffer with `rows` as one undoable edit.
+    fn apply(&mut self, rows: Vec<Vec<char>>, cursor: Index2) {
+        // edtui's undo snapshot is private; its Paste action takes one before
+        // editing, so run it against a throwaway clipboard, then overwrite.
+        // (Paste returns before snapshotting when the clipboard is empty.)
+        let mut scratch = InternalClipboard::default();
+        scratch.set_text(" ".into());
+        self.state.set_clipboard(scratch);
+        self.state.execute(Paste);
+        self.state.set_clipboard(self.clip.clone());
+        let joined: Vec<String> = rows.iter().map(|r| r.iter().collect()).collect();
+        self.state.lines = Lines::from(joined.join("\n").as_str());
+        self.state.cursor = cursor;
         self.refresh_modified();
     }
 
@@ -113,6 +184,75 @@ impl EditorBuffer {
     }
 }
 
+/// Vim put semantics over a buffer of rows. Text is linewise when it starts
+/// with `\n` (edtui's yy/dd/V convention) or ends with one (lines copied
+/// from outside); otherwise it is inserted inside the current line.
+fn put_text(
+    mut rows: Vec<Vec<char>>,
+    cursor: Index2,
+    text: &str,
+    after: bool,
+) -> (Vec<Vec<char>>, Index2) {
+    let text = normalize_newlines(text);
+    if rows.is_empty() {
+        rows.push(Vec::new());
+    }
+    let row = cursor.row.min(rows.len() - 1);
+
+    let linewise = text.strip_prefix('\n').or_else(|| text.strip_suffix('\n'));
+    if let Some(body) = linewise {
+        let at = if after { row + 1 } else { row };
+        let new: Vec<Vec<char>> = body.split('\n').map(|l| l.chars().collect()).collect();
+        let first_non_blank = new[0].iter().take_while(|c| c.is_whitespace()).count();
+        rows.splice(at..at, new);
+        return (rows, Index2::new(at, first_non_blank));
+    }
+
+    let line = &rows[row];
+    let col = if after && !line.is_empty() {
+        cursor.col + 1
+    } else {
+        cursor.col
+    }
+    .min(line.len());
+    let (rows, end) = insert_chars(rows, Index2::new(row, col), &text);
+    // Vim leaves the cursor on the last char of a one-line put, and on the
+    // first char of a multi-line one.
+    let cursor = if end.row == row {
+        Index2::new(row, end.col.saturating_sub(1))
+    } else {
+        Index2::new(row, col)
+    };
+    (rows, cursor)
+}
+
+/// Insert `text` before column `at.col`; returns the rows and the position
+/// just past the inserted text.
+fn insert_chars(mut rows: Vec<Vec<char>>, at: Index2, text: &str) -> (Vec<Vec<char>>, Index2) {
+    if rows.is_empty() {
+        rows.push(Vec::new());
+    }
+    let row = at.row.min(rows.len() - 1);
+    let col = at.col.min(rows[row].len());
+    let tail = rows[row].split_off(col);
+    let mut end = Index2::new(row, col);
+    for (i, seg) in normalize_newlines(text).split('\n').enumerate() {
+        if i > 0 {
+            end = Index2::new(end.row + 1, 0);
+            rows.insert(end.row, Vec::new());
+        }
+        rows[end.row].extend(seg.chars());
+        end.col += seg.chars().count();
+    }
+    rows[end.row].extend(tail);
+    (rows, end)
+}
+
+/// Terminals deliver pasted line breaks as `\r` or `\r\n`.
+fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 /// edtui only appends to the search pattern for chars with no modifiers, so
 /// uppercase letters and shifted symbols (`G`, `?`) are silently dropped.
 /// Terminals already deliver the shifted char, so the flag can go.
@@ -142,6 +282,7 @@ mod tests {
             state: EditorState::new(Lines::from("x\nGET /a")),
             path: PathBuf::new(),
             handler: EditorEventHandler::default(),
+            clip: Clipboard::new(InternalClipboard::default()),
             saved_hash: 0,
             modified: false,
         };
@@ -151,6 +292,88 @@ mod tests {
         }
         assert_eq!(buf.state.search_pattern(), "GET");
         assert_eq!(buf.cursor(), Index2::new(1, 0));
+    }
+
+    fn rows(s: &str) -> Vec<Vec<char>> {
+        s.split('\n').map(|l| l.chars().collect()).collect()
+    }
+
+    fn put(buf: &str, cur: (usize, usize), text: &str, after: bool) -> (String, (usize, usize)) {
+        let (r, c) = put_text(rows(buf), Index2::new(cur.0, cur.1), text, after);
+        let s: Vec<String> = r.iter().map(|l| l.iter().collect()).collect();
+        (s.join("\n"), (c.row, c.col))
+    }
+
+    #[test]
+    fn put_charwise() {
+        assert_eq!(put("abcd", (0, 1), "XY", true), ("abXYcd".into(), (0, 3)));
+        assert_eq!(put("abcd", (0, 1), "XY", false), ("aXYbcd".into(), (0, 2)));
+        assert_eq!(put("abcd", (0, 0), "XY", false), ("XYabcd".into(), (0, 1)));
+        assert_eq!(put("abcd", (0, 3), "XY", true), ("abcdXY".into(), (0, 5)));
+        assert_eq!(put("", (0, 0), "XY", true), ("XY".into(), (0, 1)));
+    }
+
+    #[test]
+    fn put_charwise_multiline() {
+        assert_eq!(
+            put("abcd", (0, 1), "X\nY", true),
+            ("abX\nYcd".into(), (0, 2))
+        );
+    }
+
+    #[test]
+    fn put_linewise() {
+        // edtui yy register shape
+        assert_eq!(
+            put("a\nb", (1, 0), "\nNEW", true),
+            ("a\nb\nNEW".into(), (2, 0))
+        );
+        assert_eq!(
+            put("a\nb", (0, 0), "\nNEW", false),
+            ("NEW\na\nb".into(), (0, 0))
+        );
+        // externally copied lines end with a newline
+        assert_eq!(
+            put("a\nb", (0, 0), "  x\ny\n", true),
+            ("a\n  x\ny\nb".into(), (1, 2))
+        );
+        assert_eq!(put("a", (0, 0), "\r\nx", true), ("a\nx".into(), (1, 0)));
+    }
+
+    #[test]
+    fn visual_yank_returns_to_start() {
+        let mut buf = EditorBuffer {
+            state: EditorState::new(Lines::from("abcd")),
+            path: PathBuf::new(),
+            handler: EditorEventHandler::default(),
+            clip: Clipboard::new(InternalClipboard::default()),
+            saved_hash: 0,
+            modified: false,
+        };
+        buf.state.set_clipboard(buf.clip.clone());
+        for c in ['l', 'v', 'l', 'y', 'p'] {
+            buf.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(buf.text(), "abbccd");
+    }
+
+    #[test]
+    fn put_is_undoable() {
+        let mut buf = EditorBuffer {
+            state: EditorState::new(Lines::from("ab")),
+            path: PathBuf::new(),
+            handler: EditorEventHandler::default(),
+            clip: Clipboard::new(InternalClipboard::default()),
+            saved_hash: 0,
+            modified: false,
+        };
+        buf.state.set_clipboard(buf.clip.clone());
+        buf.clip.set_text("X".into());
+        buf.handle_key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT));
+        assert_eq!(buf.text(), "Xab");
+        buf.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(buf.text(), "ab");
+        assert_eq!(buf.clip.get_text(), "X");
     }
 
     #[test]

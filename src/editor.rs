@@ -16,6 +16,11 @@ pub struct EditorBuffer {
     /// copy private, and `p`/`P` need to read it.
     clip: Clipboard,
     yank: Yank,
+    jumps: JumpList,
+    /// The previous key was a bare `g`, so a `g` now completes `gg`.
+    after_g: bool,
+    /// Cursor when `/` was pressed; edtui moves it while the pattern is typed.
+    search_origin: Index2,
     saved_hash: u64,
     modified: bool,
 }
@@ -27,6 +32,50 @@ enum Yank {
     Idle,
     Op,
     Inner,
+}
+
+/// Vim's jump list for `ctrl-o` / `ctrl-i`, with neovim's `jumpoptions=stack`
+/// behavior: a new jump after going back drops the forward entries.
+#[derive(Default)]
+struct JumpList {
+    entries: Vec<Index2>,
+    /// Position in `entries`; equal to its length when not browsing back.
+    idx: usize,
+}
+
+const MAX_JUMPS: usize = 100;
+
+impl JumpList {
+    /// Remember `from` as the place a jump left. Vim keeps one entry per line.
+    fn push(&mut self, from: Index2) {
+        self.entries.truncate(self.idx);
+        self.entries.retain(|p| p.row != from.row);
+        self.entries.push(from);
+        if self.entries.len() > MAX_JUMPS {
+            self.entries.remove(0);
+        }
+        self.idx = self.entries.len();
+    }
+
+    fn back(&mut self, current: Index2) -> Option<Index2> {
+        if self.idx == self.entries.len() {
+            // Leaving the tip: record it so ctrl-i can come back here.
+            self.push(current);
+            if self.entries.len() < 2 {
+                return None;
+            }
+            self.idx = self.entries.len() - 1;
+        }
+        self.idx = self.idx.checked_sub(1)?;
+        Some(self.entries[self.idx])
+    }
+
+    fn forward(&mut self) -> Option<Index2> {
+        let next = self.idx + 1;
+        let pos = *self.entries.get(next)?;
+        self.idx = next;
+        Some(pos)
+    }
 }
 
 impl EditorBuffer {
@@ -49,6 +98,9 @@ impl EditorBuffer {
             handler: EditorEventHandler::default(),
             clip,
             yank: Yank::Idle,
+            jumps: JumpList::default(),
+            after_g: false,
+            search_origin: Index2::default(),
             saved_hash,
             modified: false,
         })
@@ -78,6 +130,7 @@ impl EditorBuffer {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        let jump_from = self.jump_origin(key);
         if self.state.mode == EditorMode::Normal && self.normal_key(key) {
             self.refresh_modified();
             return;
@@ -95,7 +148,57 @@ impl EditorBuffer {
         if let Some(start) = yank_start {
             self.state.cursor = start;
         }
+        // Compared with the origin, not the pre-key cursor: a search has
+        // already moved the cursor by the time Enter confirms it.
+        if let Some(from) = jump_from
+            && self.state.cursor.row != from.row
+        {
+            self.jumps.push(from);
+        }
         self.refresh_modified();
+    }
+
+    /// Where a jump would leave from if `key` is one of edtui's jump motions
+    /// (`G`, `gg`, `n`, `N`, a confirmed `/` search), else `None`.
+    fn jump_origin(&mut self, key: KeyEvent) -> Option<Index2> {
+        let plain = matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT);
+        let after_g = std::mem::take(&mut self.after_g);
+        match (self.state.mode, key.code) {
+            (EditorMode::Normal, KeyCode::Char('/')) if plain => {
+                self.search_origin = self.state.cursor;
+                None
+            }
+            (EditorMode::Search, KeyCode::Enter) => Some(self.search_origin),
+            (EditorMode::Normal, KeyCode::Char('G' | 'n' | 'N')) if plain => {
+                Some(self.state.cursor)
+            }
+            (EditorMode::Normal, KeyCode::Char('g')) if plain => {
+                self.after_g = !after_g;
+                after_g.then_some(self.state.cursor)
+            }
+            _ => None,
+        }
+    }
+
+    /// `ctrl-o`: back to where the last jump left from.
+    pub fn jump_back(&mut self) {
+        if let Some(pos) = self.jumps.back(self.state.cursor) {
+            self.go_to(pos);
+        }
+    }
+
+    /// `ctrl-i`: forward again after `ctrl-o`.
+    pub fn jump_forward(&mut self) {
+        if let Some(pos) = self.jumps.forward() {
+            self.go_to(pos);
+        }
+    }
+
+    /// Move to `pos`, clamped: lines may have been deleted since it was saved.
+    fn go_to(&mut self, pos: Index2) {
+        let row = pos.row.min(self.state.lines.len().saturating_sub(1));
+        let len = self.state.lines.len_col(row).unwrap_or(0);
+        self.state.cursor = Index2::new(row, pos.col.min(len.saturating_sub(1)));
     }
 
     /// Normal-mode keys edtui gets wrong or lacks. Returns whether the key
@@ -242,10 +345,15 @@ impl EditorBuffer {
         Ok(())
     }
 
-    /// Move the cursor to the start of a given line (0-based), clamped to the buffer.
+    /// Move the cursor to the start of a given line (0-based), clamped to the
+    /// buffer, recording a jump like vim's section and line motions do.
     pub fn goto_line(&mut self, row: usize) {
         let last = self.state.lines.len().saturating_sub(1);
+        let from = self.state.cursor;
         self.state.cursor = Index2::new(row.min(last), 0);
+        if self.state.cursor.row != from.row {
+            self.jumps.push(from);
+        }
     }
 
     /// Append text at the end of the buffer through the paste path, so the
@@ -443,6 +551,9 @@ mod tests {
             handler: EditorEventHandler::default(),
             clip: Clipboard::new(InternalClipboard::default()),
             yank: Yank::Idle,
+            jumps: JumpList::default(),
+            after_g: false,
+            search_origin: Index2::default(),
             saved_hash: 0,
             modified: false,
         };
@@ -508,6 +619,9 @@ mod tests {
             handler: EditorEventHandler::default(),
             clip: Clipboard::new(InternalClipboard::default()),
             yank: Yank::Idle,
+            jumps: JumpList::default(),
+            after_g: false,
+            search_origin: Index2::default(),
             saved_hash: 0,
             modified: false,
         };
@@ -526,6 +640,9 @@ mod tests {
             handler: EditorEventHandler::default(),
             clip: Clipboard::new(InternalClipboard::default()),
             yank: Yank::Idle,
+            jumps: JumpList::default(),
+            after_g: false,
+            search_origin: Index2::default(),
             saved_hash: 0,
             modified: false,
         };
@@ -545,6 +662,9 @@ mod tests {
             handler: EditorEventHandler::default(),
             clip: Clipboard::new(InternalClipboard::default()),
             yank: Yank::Idle,
+            jumps: JumpList::default(),
+            after_g: false,
+            search_origin: Index2::default(),
             saved_hash: 0,
             modified: false,
         };
@@ -552,9 +672,15 @@ mod tests {
         buf
     }
 
+    /// Type `keys` like a terminal would: uppercase arrives with SHIFT.
     fn keys(buf: &mut EditorBuffer, keys: &str) {
         for c in keys.chars() {
-            buf.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            let mods = if c.is_uppercase() {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            buf.handle_key(KeyEvent::new(KeyCode::Char(c), mods));
         }
     }
 
@@ -613,6 +739,65 @@ mod tests {
         buf.state.mode = EditorMode::Normal;
         keys(&mut buf, "u");
         assert_eq!(buf.text(), "abcd");
+    }
+
+    #[test]
+    fn jump_list_back_and_forward() {
+        let mut buf = buffer("a\nb\nc\nd\ne");
+        keys(&mut buf, "G"); // 0 -> 4
+        buf.goto_line(2); // 4 -> 2
+        buf.jump_back();
+        assert_eq!(buf.cursor().row, 4);
+        buf.jump_back();
+        assert_eq!(buf.cursor().row, 0);
+        buf.jump_back();
+        assert_eq!(buf.cursor().row, 0);
+        buf.jump_forward();
+        assert_eq!(buf.cursor().row, 4);
+        buf.jump_forward();
+        assert_eq!(buf.cursor().row, 2);
+        buf.jump_forward();
+        assert_eq!(buf.cursor().row, 2);
+    }
+
+    #[test]
+    fn jumps_record_gg_and_search_but_not_j() {
+        let mut buf = buffer("a\nb\nc\nzz");
+        keys(&mut buf, "jj"); // plain motions are not jumps
+        buf.jump_back();
+        buf.jump_back();
+        assert_eq!(buf.cursor().row, 2);
+        keys(&mut buf, "gg"); // 2 -> 0
+        keys(&mut buf, "/zz");
+        buf.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // 0 -> 3
+        assert_eq!(buf.cursor().row, 3);
+        buf.jump_back();
+        assert_eq!(buf.cursor().row, 0);
+        buf.jump_back();
+        assert_eq!(buf.cursor().row, 2);
+    }
+
+    #[test]
+    fn new_jump_drops_forward_entries() {
+        let mut buf = buffer("a\nb\nc\nd");
+        buf.goto_line(3);
+        buf.jump_back(); // at 0, forward holds 3
+        buf.goto_line(1);
+        buf.jump_forward();
+        assert_eq!(buf.cursor().row, 1);
+        buf.jump_back();
+        assert_eq!(buf.cursor().row, 0);
+    }
+
+    #[test]
+    fn jump_back_clamps_to_shorter_buffer() {
+        let mut buf = buffer("a\nb\nlong line");
+        buf.goto_line(2);
+        keys(&mut buf, "$");
+        buf.goto_line(0);
+        keys(&mut buf, "jdddd");
+        buf.jump_back();
+        assert_eq!(buf.cursor(), Index2::new(0, 0));
     }
 
     #[test]

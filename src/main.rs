@@ -106,11 +106,25 @@ fn main() -> Result<()> {
     let mut app = app::App::new(file, cli.env)?;
 
     let mut terminal = ratatui::init();
-    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
+    // The kitty keyboard protocol tells ctrl-i from Tab and ctrl-enter from
+    // Enter. Terminals without it ignore the request, so it is sent without
+    // first querying support (the query can stall on silent terminals). The
+    // flags live on the alternate screen and drop when ratatui leaves it.
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        crossterm::event::EnableBracketedPaste,
+        crossterm::event::PushKeyboardEnhancementFlags(
+            crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+        )
+    );
 
     let result = app.run(&mut terminal, runtime.handle().clone());
 
-    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        crossterm::event::PopKeyboardEnhancementFlags,
+        crossterm::event::DisableBracketedPaste
+    );
     ratatui::restore();
     result
 }

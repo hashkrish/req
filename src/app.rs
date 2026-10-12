@@ -348,7 +348,13 @@ impl App {
                 self.pending = Some(c);
             }
             KeyCode::Enter => self.send_request_under_cursor(),
+            // Terminals without the kitty keyboard protocol send ctrl-i as
+            // Tab, so there it cycles focus instead.
             KeyCode::Tab => self.cycle_focus(),
+            KeyCode::Char('o') if key.modifiers == KeyModifiers::CONTROL => self.buffer.jump_back(),
+            KeyCode::Char('i') if key.modifiers == KeyModifiers::CONTROL => {
+                self.buffer.jump_forward()
+            }
             _ => self.buffer.handle_key(key),
         }
     }

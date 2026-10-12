@@ -49,10 +49,69 @@ impl StatusMsg {
     }
 }
 
-/// State of the `:` command line while it is open.
+/// State of the `:` command line while it is open. `cursor` is a char
+/// index, not a byte offset, so non-ASCII input edits without panicking.
+#[derive(Default)]
 pub struct CommandLine {
     pub input: String,
     pub cursor: usize,
+}
+
+impl CommandLine {
+    fn byte(&self, char_idx: usize) -> usize {
+        self.input
+            .char_indices()
+            .nth(char_idx)
+            .map_or(self.input.len(), |(b, _)| b)
+    }
+
+    fn len(&self) -> usize {
+        self.input.chars().count()
+    }
+
+    fn insert(&mut self, c: char) {
+        let at = self.byte(self.cursor);
+        self.input.insert(at, c);
+        self.cursor += 1;
+    }
+
+    /// Delete the chars between `from` and the cursor, leaving it at `from`.
+    fn delete_back_to(&mut self, from: usize) {
+        let range = self.byte(from)..self.byte(self.cursor);
+        self.input.replace_range(range, "");
+        self.cursor = from;
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor > 0 {
+            self.delete_back_to(self.cursor - 1);
+        }
+    }
+
+    fn delete_forward(&mut self) {
+        if self.cursor < self.len() {
+            self.cursor += 1;
+            self.backspace();
+        }
+    }
+
+    /// Readline `ctrl-w`: spaces before the cursor, then the word before them.
+    fn delete_word(&mut self) {
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut from = self.cursor;
+        while from > 0 && chars[from - 1].is_whitespace() {
+            from -= 1;
+        }
+        while from > 0 && !chars[from - 1].is_whitespace() {
+            from -= 1;
+        }
+        self.delete_back_to(from);
+    }
+
+    fn kill_to_end(&mut self) {
+        let at = self.byte(self.cursor);
+        self.input.truncate(at);
+    }
 }
 
 /// Completion messages from background request tasks.
@@ -281,10 +340,7 @@ impl App {
 
         match key.code {
             KeyCode::Char(':') => {
-                self.command = Some(CommandLine {
-                    input: String::new(),
-                    cursor: 0,
-                });
+                self.command = Some(CommandLine::default());
             }
             // Prefix keys for app chords. They are held back one keystroke;
             // unmatched chords are replayed into edtui (e.g. g,g -> goto top).
@@ -345,10 +401,7 @@ impl App {
             }
             KeyCode::Tab => self.cycle_focus(),
             KeyCode::Char(':') => {
-                self.command = Some(CommandLine {
-                    input: String::new(),
-                    cursor: 0,
-                });
+                self.command = Some(CommandLine::default());
             }
             KeyCode::Char('g') if key.modifiers.is_empty() => self.pending = Some('g'),
             _ => resp.handle_key(key),
@@ -359,32 +412,35 @@ impl App {
         let Some(cmd) = self.command.as_mut() else {
             return;
         };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Esc => self.command = None,
+            KeyCode::Char('c') if ctrl => self.command = None,
             KeyCode::Enter => {
                 let input = self.command.take().map(|c| c.input).unwrap_or_default();
                 self.execute_command(input.trim().to_string());
             }
-            KeyCode::Backspace => {
-                if cmd.cursor == 0 {
-                    self.command = None;
-                } else {
-                    cmd.cursor -= 1;
-                    cmd.input.remove(cmd.cursor);
-                }
-            }
+            // Like vim, backspacing an empty command line closes it.
+            KeyCode::Backspace if cmd.input.is_empty() => self.command = None,
+            KeyCode::Char('h') if ctrl && cmd.input.is_empty() => self.command = None,
+            KeyCode::Backspace if ctrl || alt => cmd.delete_word(),
+            KeyCode::Char('w') if ctrl => cmd.delete_word(),
+            KeyCode::Backspace => cmd.backspace(),
+            KeyCode::Char('h') if ctrl => cmd.backspace(),
+            KeyCode::Delete => cmd.delete_forward(),
+            KeyCode::Char('d') if ctrl => cmd.delete_forward(),
+            KeyCode::Char('u') if ctrl => cmd.delete_back_to(0),
+            KeyCode::Char('k') if ctrl => cmd.kill_to_end(),
             KeyCode::Left => cmd.cursor = cmd.cursor.saturating_sub(1),
-            KeyCode::Right => cmd.cursor = (cmd.cursor + 1).min(cmd.input.len()),
+            KeyCode::Char('b') if ctrl => cmd.cursor = cmd.cursor.saturating_sub(1),
+            KeyCode::Right => cmd.cursor = (cmd.cursor + 1).min(cmd.len()),
+            KeyCode::Char('f') if ctrl => cmd.cursor = (cmd.cursor + 1).min(cmd.len()),
             KeyCode::Home => cmd.cursor = 0,
-            KeyCode::End => cmd.cursor = cmd.input.len(),
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                cmd.input.clear();
-                cmd.cursor = 0;
-            }
-            KeyCode::Char(c) => {
-                cmd.input.insert(cmd.cursor, c);
-                cmd.cursor += 1;
-            }
+            KeyCode::Char('a') if ctrl => cmd.cursor = 0,
+            KeyCode::End => cmd.cursor = cmd.len(),
+            KeyCode::Char('e') if ctrl => cmd.cursor = cmd.len(),
+            KeyCode::Char(c) if !ctrl && !alt => cmd.insert(c),
             _ => {}
         }
     }
@@ -906,4 +962,43 @@ fn first_content_line(req: &crate::parser::RequestDef, text: &str) -> usize {
         return i;
     }
     *req.lines.start()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(input: &str, cursor: usize) -> CommandLine {
+        CommandLine {
+            input: input.to_string(),
+            cursor,
+        }
+    }
+
+    #[test]
+    fn command_line_edits_by_char() {
+        let mut c = line("var név", 7);
+        c.backspace();
+        assert_eq!((c.input.as_str(), c.cursor), ("var né", 6));
+        c.cursor = 5;
+        c.insert('ü');
+        assert_eq!((c.input.as_str(), c.cursor), ("var nüé", 6));
+        c.delete_forward();
+        assert_eq!(c.input, "var nü");
+    }
+
+    #[test]
+    fn command_line_readline_deletes() {
+        let mut c = line("env  staging prod", 12);
+        c.delete_word();
+        assert_eq!((c.input.as_str(), c.cursor), ("env   prod", 5));
+        c.delete_word();
+        assert_eq!((c.input.as_str(), c.cursor), (" prod", 0));
+        let mut c = line("w out.http", 2);
+        c.kill_to_end();
+        assert_eq!(c.input, "w ");
+        let mut c = line("w out.http", 2);
+        c.delete_back_to(0);
+        assert_eq!((c.input.as_str(), c.cursor), ("out.http", 0));
+    }
 }

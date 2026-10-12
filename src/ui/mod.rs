@@ -2,7 +2,7 @@ pub mod highlight;
 pub mod picker;
 pub mod tree;
 
-use edtui::{EditorMode, EditorTheme, EditorView};
+use edtui::{EditorMode, EditorState, EditorTheme, EditorView};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -136,20 +136,26 @@ fn draw_response(f: &mut Frame, app: &mut App, area: Rect, side_by_side: bool) {
         .render(inner, f.buffer_mut());
 }
 
+/// The edtui state that currently receives keys, if any (the tree has none).
+fn focused_editor(app: &App) -> Option<&EditorState> {
+    match app.focus {
+        Focus::Editor => Some(&app.buffer.state),
+        Focus::Response => app.response.as_ref().map(|r| &r.state),
+        Focus::Tree => None,
+    }
+}
+
 fn draw_statusline(f: &mut Frame, app: &App, area: Rect) {
-    let mode = match app.focus {
-        Focus::Editor | Focus::Tree => app.buffer.mode(),
-        Focus::Response => app
-            .response
-            .as_ref()
-            .map(|r| r.mode())
-            .unwrap_or(EditorMode::Normal),
-    };
-    let (mode_label, mode_color) = match mode {
-        EditorMode::Normal => (" NORMAL ", Color::Blue),
-        EditorMode::Insert => (" INSERT ", Color::Green),
-        EditorMode::Visual => (" VISUAL ", Color::Magenta),
-        EditorMode::Search => (" SEARCH ", Color::Yellow),
+    let (mode_label, mode_color) = if app.command.is_some() {
+        (" COMMAND ", Color::Cyan)
+    } else {
+        match focused_editor(app).map(|s| s.mode) {
+            None => (" TREE ", Color::Cyan),
+            Some(EditorMode::Normal) => (" NORMAL ", Color::Blue),
+            Some(EditorMode::Insert) => (" INSERT ", Color::Green),
+            Some(EditorMode::Visual) => (" VISUAL ", Color::Magenta),
+            Some(EditorMode::Search) => (" SEARCH ", Color::Yellow),
+        }
     };
 
     let mut file = app.buffer.file_name();
@@ -207,6 +213,13 @@ fn draw_command_row(f: &mut Frame, app: &App, area: Rect) {
         let line = Line::from(format!(":{}", cmd.input));
         f.render_widget(Paragraph::new(line), area);
         f.set_cursor_position(Position::new(area.x + 1 + cmd.cursor as u16, area.y));
+    } else if let Some(state) = focused_editor(app).filter(|s| s.mode == EditorMode::Search) {
+        // edtui's own status line (which echoes the pattern) is hidden, so
+        // the pattern being typed is echoed here vim-style.
+        let pattern = state.search_pattern();
+        let width = pattern.chars().count() as u16;
+        f.render_widget(Paragraph::new(format!("/{pattern}")), area);
+        f.set_cursor_position(Position::new(area.x + 1 + width, area.y));
     } else if let Some(msg) = &app.status {
         let style = if msg.is_error {
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)

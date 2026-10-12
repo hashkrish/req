@@ -1,6 +1,7 @@
 //! Floating list picker (environments, history, requests) with fzf-style
 //! type-to-filter: printable keys narrow the list, arrows/ctrl move, Enter
-//! picks. Filtering is a case-insensitive subsequence match.
+//! picks. Filtering is fzf-like: space-separated terms each match as a
+//! case-insensitive subsequence, in any order.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
@@ -18,7 +19,8 @@ pub struct Picker {
     pub title: String,
     items: Vec<String>,
     pub filter: String,
-    /// Indices into `items` that match `filter`, in item order.
+    /// Indices into `items` that match `filter`: items whose terms appear in
+    /// typed order first, each group in item order.
     visible: Vec<usize>,
     /// Index into `visible`.
     pub selected: usize,
@@ -56,9 +58,14 @@ impl Picker {
     }
 
     fn refilter(&mut self) {
-        self.visible = (0..self.items.len())
-            .filter(|&i| fuzzy_match(&self.items[i], &self.filter))
+        let terms: Vec<&str> = self.filter.split_whitespace().collect();
+        let in_order = terms.concat();
+        let mut visible: Vec<usize> = (0..self.items.len())
+            .filter(|&i| terms.iter().all(|t| fuzzy_match(&self.items[i], t)))
             .collect();
+        // Stable sort: in-order matches first, original order within each.
+        visible.sort_by_key(|&i| !fuzzy_match(&self.items[i], &in_order));
+        self.visible = visible;
         self.selected = 0;
     }
 
@@ -186,6 +193,31 @@ mod tests {
         assert_eq!(p.current(), Some("alpha"));
         p.select_next();
         assert_eq!(p.current(), Some("beta"));
+    }
+
+    #[test]
+    fn terms_match_in_any_order() {
+        let mut p = picker(&["list users", "get user", "user list"]);
+        for c in "user list".chars() {
+            p.push_filter(c);
+        }
+        // Both orders match; the typed order ranks first.
+        assert_eq!(p.current(), Some("user list"));
+        p.select_next();
+        assert_eq!(p.current(), Some("list users"));
+        p.select_next();
+        assert_eq!(p.current(), Some("user list"));
+    }
+
+    #[test]
+    fn every_term_must_match() {
+        let mut p = picker(&["login", "logout"]);
+        for c in "lo out".chars() {
+            p.push_filter(c);
+        }
+        assert_eq!(p.current(), Some("logout"));
+        p.select_next();
+        assert_eq!(p.current(), Some("logout"));
     }
 
     #[test]

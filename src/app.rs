@@ -485,12 +485,18 @@ impl App {
             return;
         };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Esc => self.picker = None,
+            KeyCode::Char('c') if ctrl => self.picker = None,
             KeyCode::Down => picker.select_next(),
             KeyCode::Up => picker.select_prev(),
             KeyCode::Char('n' | 'j') if ctrl => picker.select_next(),
             KeyCode::Char('p' | 'k') if ctrl => picker.select_prev(),
+            KeyCode::Char('w') if ctrl => picker.pop_word(),
+            KeyCode::Backspace if ctrl || alt => picker.pop_word(),
+            KeyCode::Char('u') if ctrl => picker.clear_filter(),
+            KeyCode::Char('h') if ctrl => picker.pop_filter(),
             KeyCode::Backspace => picker.pop_filter(),
             KeyCode::Char('y') if ctrl && matches!(picker.action, PickerAction::History) => {
                 let idx = picker.current_index().unwrap_or(usize::MAX);
@@ -537,7 +543,7 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char(c) if !ctrl => picker.push_filter(c),
+            KeyCode::Char(c) if !ctrl && !alt => picker.push_filter(c),
             _ => {}
         }
     }

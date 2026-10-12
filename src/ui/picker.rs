@@ -57,6 +57,21 @@ impl Picker {
         self.refilter();
     }
 
+    /// Readline `ctrl-w`: drop trailing spaces, then the word before them.
+    pub fn pop_word(&mut self) {
+        let kept = self
+            .filter
+            .trim_end()
+            .trim_end_matches(|c: char| !c.is_whitespace());
+        self.filter.truncate(kept.len());
+        self.refilter();
+    }
+
+    pub fn clear_filter(&mut self) {
+        self.filter.clear();
+        self.refilter();
+    }
+
     fn refilter(&mut self) {
         let terms: Vec<&str> = self.filter.split_whitespace().collect();
         let in_order = terms.concat();
@@ -218,6 +233,26 @@ mod tests {
         assert_eq!(p.current(), Some("logout"));
         p.select_next();
         assert_eq!(p.current(), Some("logout"));
+    }
+
+    #[test]
+    fn readline_deletes() {
+        let mut p = picker(&["get user", "list users"]);
+        for c in "list us  ".chars() {
+            p.push_filter(c);
+        }
+        p.pop_word();
+        assert_eq!(p.filter, "list ");
+        p.pop_word();
+        assert_eq!(p.filter, "");
+        p.pop_word();
+        assert_eq!(p.filter, "");
+        for c in "zz".chars() {
+            p.push_filter(c);
+        }
+        assert_eq!(p.current(), None);
+        p.clear_filter();
+        assert_eq!(p.current(), Some("get user"));
     }
 
     #[test]

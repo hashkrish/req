@@ -44,8 +44,9 @@ $ req api.http
 | `:` | command line |
 | vim | `hjkl w b e 0 $ gg G i a o dd yy ciw v / n N u ctrl-r …` |
 
-Pickers filter as you type (fzf-style subsequence match): arrows or
-`ctrl-n`/`ctrl-p` move, Enter picks, Backspace widens, Esc closes.
+Pickers filter as you type (fzf-style: space-separated terms match in any
+order): arrows or `ctrl-n`/`ctrl-p` move, Enter picks, Backspace widens,
+`ctrl-w` deletes a word, `ctrl-u` clears, Esc or `ctrl-c` closes.
 
 In the response pane: `q` close, `gh` toggle headers, `gr` raw/pretty, `/`
 search, `y` yank — the pane is a read-only vim buffer.

@@ -12,7 +12,7 @@ use ratatui::widgets::{Block, Clear, List, ListItem, ListState};
 pub enum PickerAction {
     SelectEnv,
     History,
-    SendRequest,
+    GotoRequest,
 }
 
 pub struct Picker {
@@ -177,7 +177,7 @@ mod tests {
         Picker::new(
             "t",
             items.iter().map(|s| s.to_string()).collect(),
-            PickerAction::SendRequest,
+            PickerAction::GotoRequest,
         )
     }
 

@@ -38,7 +38,7 @@ $ req api.http
 | `ctrl-o` / `ctrl-i` | jump back / forward (`gg G n N /` `]] [[ gs` are jumps) |
 | `Tab` | cycle focus editor ↔ response (↔ tree) |
 | `ge` | environment picker |
-| `gs` | request picker — fuzzy-pick a request and send it |
+| `gs` | request picker — Enter jumps to it, `ctrl-enter` / `alt-enter` also sends |
 | `gt` | toggle the file/request tree |
 | `gH` | history (Enter re-runs, `ctrl-y` copies as curl) |
 | `yc` | yank request under cursor as a curl command |
@@ -49,8 +49,9 @@ Pickers filter as you type (fzf-style: space-separated terms match in any
 order): arrows or `ctrl-n`/`ctrl-p` move, Enter picks, Backspace widens,
 `ctrl-w` deletes a word, `ctrl-u` clears, Esc or `ctrl-c` closes.
 
-`ctrl-i` needs a terminal with the kitty keyboard protocol (kitty, WezTerm,
-foot, Ghostty, Alacritty). Elsewhere `ctrl-i` is `Tab` (focus cycling).
+`ctrl-i` and `ctrl-enter` need a terminal with the kitty keyboard protocol
+(kitty, WezTerm, foot, Ghostty, Alacritty). Elsewhere `ctrl-i` is `Tab`
+(focus cycling) and `alt-enter` stands in for `ctrl-enter`.
 
 In the response pane: `q` close, `gh` toggle headers, `gr` raw/pretty, `/`
 search, `y` yank — the pane is a read-only vim buffer.

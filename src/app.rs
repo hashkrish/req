@@ -596,11 +596,15 @@ impl App {
                             }
                         }
                     }
-                    PickerAction::SendRequest => {
+                    PickerAction::GotoRequest => {
                         if let Some(&line) = self.request_lines.get(idx) {
                             self.buffer.goto_line(line);
                             self.focus = Focus::Editor;
-                            self.send_request_under_cursor();
+                            // ctrl-enter needs the kitty keyboard protocol;
+                            // alt-enter is the fallback that works anywhere.
+                            if ctrl || alt {
+                                self.send_request_under_cursor();
+                            }
                         }
                     }
                 }
@@ -730,9 +734,9 @@ impl App {
             .collect();
         let items = file.requests.iter().map(|r| r.label()).collect();
         self.picker = Some(Picker::new(
-            "send request",
+            "go to request (ctrl/alt-enter sends)",
             items,
-            PickerAction::SendRequest,
+            PickerAction::GotoRequest,
         ));
     }
 
